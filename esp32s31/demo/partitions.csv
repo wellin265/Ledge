@@ -1,0 +1,5 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# 16MB Flash：nvs + phy_init + factory(8MB)，无 OTA；内嵌 UI 字体与图标随 factory 镜像存放
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xF000,   0x1000,
+factory,  app,  factory, 0x10000,  0x800000,

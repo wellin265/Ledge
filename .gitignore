@@ -1,0 +1,14 @@
+# Local tool workspace & build artifacts
+.workbuddy/
+**/.workbuddy/
+build/
+**/build/
+sdkconfig
+**/sdkconfig
+**/sdkconfig.old
+managed_components/
+**/managed_components/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,11 @@
+## IDF Component Manager Manifest File
+dependencies:
+  idf:
+    version: ">=6.1.0"
+  # 固定精确版本以命中本地组件缓存并保证 TinyUSB（内置 vendored tinyusb）与解码器行为可复现
+  espressif/esp_tinyusb:
+    version: "3.0.1"
+    public: false
+  espressif/esp_audio_codec:
+    version: "2.6.2"
+    public: false

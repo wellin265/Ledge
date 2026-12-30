@@ -1,0 +1,14 @@
+# Keep source/docs normalized to LF in repository; keep binaries & CAD files byte-exact
+* text=auto eol=lf
+*.step binary
+*.STEP binary
+*.stp binary
+*.dwg binary
+*.DWG binary
+*.pdf binary
+*.bin binary
+*.ttf binary
+*.otf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
