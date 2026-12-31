@@ -37,4 +37,7 @@ idf.py -p <串口> flash monitor
 
 - 工程代码采用 **Apache License 2.0**（见根目录 `LICENSE`）。
 - 内嵌 UI 字体与随仓附带的源字体 **Noto Sans SC** 采用 **SIL Open Font License 1.1**（见 `demo/assets/fonts/LICENSE-NotoSansSC.txt`）。
-- `demo/docs/apple-design-skill/` 等设计参考资料保留各自附带的开源许可证，不参与固件编译。
+
+## 屏幕资料
+
+- 仓库地址：https://github.com/osptek/display-tft-3.48inch-172x640.git

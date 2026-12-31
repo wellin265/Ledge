@@ -12,8 +12,8 @@ class Touch;
 /**
  * @brief 172x640 QSPI AXS15231B 的 LVGL 9.4 显示/触摸端口
  *
- * QSPI 只支持从 (0,0) 整屏顺序刷新，因此使用整屏 DIRECT 缓冲 + 自定义整帧 flush：
- * 脏区按 LVGL 原生小端渲染，最后一块脏区完成后整屏转大端发送并等待 DMA 完成。
+ * QSPI 只支持整屏顺序刷新：使用 LVGL FULL 模式（full_refresh）+ PSRAM 整屏缓冲，
+ * LVGL 以 RGB565_SWAPPED 直接渲染大端像素，flush 由 esp_lvgl_port 默认回调整屏发送。
  */
 class DisplayLvgl {
 public:

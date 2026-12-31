@@ -9,6 +9,8 @@
 
 #include "board_pins.hpp"
 #include "display_lvgl.hpp"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "lcd.hpp"
 #include "my_iic.hpp"
 #include "my_spi.hpp"
@@ -102,7 +104,7 @@ void lcd_lvgl(void)
     ESP_ERROR_CHECK(g_lcd_obj.init());
     ESP_ERROR_CHECK(g_touch.init());
 
-    /* 2. 初始化 LVGL 端口（172x640 RGB565 整屏单缓冲 + 自定义整帧 flush） */
+    /* 2. 初始化 LVGL 端口（172x640 PSRAM 整屏缓冲：FULL 全屏渲染 + RGB565_SWAPPED，flush 由 esp_lvgl_port 默认回调处理） */
     static DisplayLvgl g_display;
     const esp_err_t disp_ret = g_display.init(g_lcd_obj, g_touch);
     if (disp_ret != ESP_OK) {
@@ -110,7 +112,7 @@ void lcd_lvgl(void)
         return;
     }
 
-    /* 3. 点亮背光（UI 首帧完成后由框架渲染，先给 50% 避免开机刺眼） */
+    /* 3. 点亮背光到 50%（屏幕底色已在 DisplayLvgl::init 设为纯黑，首帧不会白闪） */
     ESP_ERROR_CHECK(g_lcd_obj.setBrightness(50));
 
     /* 4. 交给 UI 框架装配骨架与页面 */

@@ -9,7 +9,6 @@
 > **当前完成度边界（重要）**：
 > 1. 三个页面当前消费的是**本地视图模型（VM）与模拟状态数据**（例如工作台的 Agent 五态与队列、正在播放的曲目列表、状态栏的 Wi-Fi/电量显示），**电脑端真实 Agent 通信协议、音频编码/上传、真实音乐流播放尚未接入**。本工程当前重点验收 UI 框架、布局规范、切页手势、Sheet 覆盖层与主题字体的真机表现。
 > 2. 源码中仍保留了旧版单页「语音助手」代码（`main/APP/VOICE_AGENT/voice_agent_app.*`、`agent_view.*`、`agent_model.hpp` 等）以及 `main/APP/LCD_TEST/`，但**当前主流程不会进入它们**（主任务调用的是 `lcd_lvgl()` → `ui_app_init()`）。`board_pins.hpp` 因引脚集中定义沿用历史位置放在 `main/APP/VOICE_AGENT/` 下，被 `lcd_lvgl.cpp` 引用，请勿删除。
-> 3. 设计规范文档位于 `docs/ui_specs/`（01~09 布局/状态/交互规范）。其中 `overnight_progress.md`、`audit-*.md`、`s9-上机验收清单.md` 属于**历史开发与走查记录快照**，若与当前源码有出入请以代码和本 README 为准。`docs/apple-design-skill/` 为设计参考用第三方资料（许可证见其目录内 `LICENSE`），不参与固件编译。
 
 ## 硬件配置
 
@@ -28,13 +27,15 @@
 ## 程序结构与任务模型
 
 ```text
-app_main()                                      NVS 初始化 + freertos_demo()
+app_main()                                      先将 LCD_RST(GPIO17) 拉低保持复位、背光(GPIO16) 拉低熄灭
+  │                                              → NVS 初始化 → freertos_demo()
   └─ freertos_demo()
        ├─ voice_agent 任务（临时初始化任务：prio 5 / 栈 24KiB / Core 0，完成后自删）
        │    └─ lcd_lvgl()
        │         ├─ MySpi + Lcd（AXS15231B QSPI 50MHz）→ init()
        │         ├─ MyIic + Touch（I2C0 400kHz）→ init()
-       │         ├─ DisplayLvgl.init()              esp_lvgl_port 2.8 + LVGL 9.4，DIRECT 整屏单缓冲
+       │         │   （Lcd::init 内部：硬复位+SWRESET → 睡眠态厂家序列 → SLPOUT/COLMOD/MADCTL → 预刷黑帧 → DISPON）
+       │         ├─ DisplayLvgl.init()              esp_lvgl_port 2.8 + LVGL 9.4，FULL 全刷 + RGB565_SWAPPED，屏幕底色设黑
        │         ├─ setBrightness(50)
        │         └─ ui_app_init(&board)             UiBoardProfile("S31-172x640", 172×640, radiusDu=0)
        │              ├─ UiPageRegistry::add()      workbench(0) / playing(1) / probe(2)
@@ -64,7 +65,8 @@ app_main()                                      NVS 初始化 + freertos_demo()
 | `main/APP/UI_APP/PAGE_PLAYING/` | 正在播放页面（控制器/视图/输入/队列等模块） |
 | `main/APP/UI_APP/PAGE_PROBE/` | UI 检视台页面（纯样式与组件样本检视） |
 | `components/UI/` | 与板型无关的通用 UI 框架（令牌、du 缩放、字体、图标、骨架、手势、磨砂、覆盖层、分页、状态栏），详见 [`components/UI/README.md`](components/UI/README.md) |
-| `main/APP/VOICE_AGENT/display_lvgl.*` | LVGL/RGB565 DIRECT 端口、整屏大端交换 flush、触摸绑定（`lcd_lvgl` 当前在用） |
+| `main/APP/VOICE_AGENT/display_lvgl.*` | LVGL FULL 显示端口（`RGB565_SWAPPED` 软件直出大端像素、`esp_lvgl_port` 默认 flush）与去抖触摸绑定（`lcd_lvgl` 当前在用） |
+| `tools/lint_ui_app.py` | UI 静态走查脚本（14 条自动化规则：`python tools/lint_ui_app.py`） |
 | `main/APP/VOICE_AGENT/board_pins.hpp` | 板级引脚宏定义（被 `lcd_lvgl.cpp` 复用） |
 | `themes/tokens.json` + `tools/gen_ui_tokens.py` | UI 设计令牌源与生成的 `components/UI/TOKENS/ui_tokens_gen.h` |
 | `tools/gen_ui_fonts.py`、`tools/gen_ui_icons.py` | 内嵌 UI 字体 binfont 与 A8 图标库生成脚本（产物已提交仓库） |
@@ -73,17 +75,16 @@ app_main()                                      NVS 初始化 + freertos_demo()
 
 ## 显示与中文资源
 
-### QSPI 整屏刷新约束
+### 冷上电防花屏时序与 QSPI 整屏刷新约束
 
-本屏 QSPI 驱动只支持从 `(0,0)` 开始的整屏顺序刷新，不能局部窗口写。LVGL 采用
-**DIRECT 脏区渲染 + 整屏单缓冲（PSRAM，220,160B）+ 自定义整帧 flush**（`display_lvgl.cpp` 中 `buff_spiram=true`、`buff_dma=false`、开启 `psram_dma_direct`）：
+本屏 QSPI 驱动只支持从 `(0,0)` 开始的整屏顺序刷新，不能局部窗口写。为消除早期“冷上电花屏、软复位正常”以及局部刷新残留问题，当前实现采用以下完整链路：
 
-1. LVGL 以小端格式只重绘脏区到 PSRAM 帧缓冲；
-2. 最后一块脏区完成后，整屏执行 `lv_draw_sw_rgb565_swap` 转为面板大端；
-3. `esp_lcd_panel_draw_bitmap(panel, 0, 0, 172, 640, fb)` 整屏发送并等待 DMA 完成；
-4. 整屏换回小端后调用 `lv_display_flush_ready()`。
+1. **入口先拉住复位**：`app_main()` 在 NVS 初始化之前就把 `LCD_RST(GPIO17)` 配为输出低、`LCD_BL(GPIO16)` 配为输出低（关背光），避免 MCU 启动窗口期总线毛刺让面板进入异常状态；`Lcd::init()` 内保持复位后再释放普通 GPIO 占用标记，交由面板驱动接管并做 LEDC PWM 背光（初始占空比 0）。
+2. **厂家序列在 SLPOUT 之前下发**：`Lcd::init()` 不走官方 `esp_lcd_panel_init()` 的默认顺序（它会先 SLPOUT 再发厂家序列），而是先做充分硬复位（低 20ms → 高 150ms）与软复位 `SWRESET(0x01)` → 延时 120ms 后，在**睡眠态**逐条发送 `s_init_cmds` 中的 29 条厂家配置命令（含末尾 `0x13` Normal Mode On），随后再单独发 `SLPOUT(0x11)` 延时 200ms、`COLMOD(0x55)` 设 RGB565、`MADCTL` 色彩顺序，最后**预刷一整帧全黑 GRAM** 清掉冷上电随机显存，再发 `DISPON(0x29)` 开显示（代码说明见 `components/BSP/LCD/README.md`）。
+3. **LVGL FULL 全屏渲染 + 大端像素软件直出**：`DisplayLvgl` 使用 LVGL `FULL` 模式（`full_refresh=true, direct_mode=false`）+ PSRAM 整屏单缓冲（172×640×2B = 220,160B，`buff_spiram=true`、`buff_dma=false`、panel IO `psram_dma_direct`）。颜色格式为 `LV_COLOR_FORMAT_RGB565_SWAPPED`，由顶层 `CMakeLists.txt` 定义的 `LV_DRAW_SW_SUPPORT_RGB565_SWAPPED=1` 让 LVGL 软件渲染直接输出面板所需大端像素——**不再需要手动交换整屏字节，也避免了 DMA 读取期间改写缓冲**。
+4. **默认 flush 与纯黑首屏**：`flush` 直接使用 `lvgl_port_add_disp` 默认回调，DMA 完成通知由 `esp_lvgl_port` 自己注册管理（因此不会再出现早期自定义回调覆盖导致的 `Callback on_color_trans_done was already set...` 告警日志）。`DisplayLvgl::init` 末尾把当前活动屏幕背景设为纯黑防首帧白闪，`lcd_lvgl` 随后把背光设为 50%，再交给 `ui_app_init()` 绘制首屏。
 
-字体 binfont 与图标 blob 在启动时也各自拷贝到 PSRAM 并常驻，运行时不再占用 Flash cache 命中带宽去解析位图。已知提示日志 `lcd_panel.io.spi: Callback on_color_trans_done was already set and now it was overwritten!` 来自自定义整帧 flush 接管底层颜色传输完成回调，为非致命提示，显示正常。
+字体 binfont 与图标 blob 在启动时也各自拷贝到 PSRAM 并常驻，运行时直接命中 PSRAM 字形数据。
 
 ### 中文字体（12 个内嵌 binfont）
 
@@ -149,25 +150,25 @@ python tools/gen_ui_tokens.py --check
 
 `partitions.csv` 中 `factory` 为 **8MB（`0x800000`）**，16MB Flash 无 OTA（剩余 8MB 当前未分配 app 槽位，可留给后续 OTA/文件系统扩展，改动前请先调整分区表注释与用途）。
 
-以下为本次发布整理时在干净外部构建目录执行 `idf.py build`（IDF v6.1.1）得到的实测数据（编译选项或 IDF 小版本不同会有小幅差异）：
+以下为本次发布整理时在工程 `build/` 目录执行 `idf.py build` 与 `idf.py size`（IDF v6.1.1）得到的最新实测数据（编译选项或 IDF 小版本不同会有小幅差异）：
 
-- 应用镜像：`s31_lcd.bin` = **2,293,104 字节（`0x22fd70`）**；8MB `factory`（`0x800000`）剩余 **6,095,504 字节（`0x5d0290`，约 72.66% 空闲）**。
+- 应用镜像：`s31_lcd.bin` = **2,306,560 字节（`0x233200`）**；8MB `factory`（`0x800000`）剩余 **6,082,048 字节（`0x5cce00`，约 72.50% 空闲）**。
 - `idf.py size` 内存摘要（ASCII 化数值）：
   ```text
-  Memory Type       Used [bytes]   Used [%]   Remain [bytes]   Total [bytes]
-  Flash (.rodata+.text 等) 2199474            -                -              -
-    .rodata         1669568        -          -                -
-    .text           529338         -          -                -
-  DIRAM             116416         23.11%     387328           503744
-  LP SRAM           60             0.18%      32708            32768
-  Total image size: 2292694 bytes (.bin may be padded larger)
+  Memory Type             Used [bytes]   Used [%]   Remain [bytes]   Total [bytes]
+  Flash (.rodata+.text 等)   2212956        -          -                -
+    .rodata                  1669720        -          -                -
+    .text                    542668         -          -                -
+  DIRAM                      116280         23.08%     387464           503744
+  LP SRAM                    60             0.18%      32708            32768
+  Total image size: 2306144 bytes (.bin may be padded larger)
   ```
 - 链接体积说明：链接器 `--gc-sections` 已回收未被当前主流程引用的旧 `VOICE_AGENT` 字体符号，因此旧 `assets/fonts/*.bin` 并未把约 0.6MB 重复计入最终 `.bin`；当前 `.rodata` 主要是 12 个新内嵌字体（约 1.2MB）、图标库（约 0.21MB）与代码常量。
 - 编译告警说明：全量构建仅有 1 处来自**未在主流程挂载的旧模块** `main/APP/LCD_TEST/lcd_test.cpp` 的 `esp_lcd_touch_get_coordinates` deprecated 提示（新版 `esp_lcd_touch` 推荐 `esp_lcd_touch_get_data`），不影响链接与运行；另有 IDF Kconfig 自身的十六进制字面量提示，属 SDK 正常输出。
 
 ## 上机验收清单
 
-1. **烧录启动**：烧录后串口无 panic / 看门狗重启，日志依次出现 `LVGL 9.4.0 显示端口就绪`、`内嵌字体：12 个 binfont`、`S31 LVGL 业务启动完成`；屏幕正常点亮（初始背光 50%），显示工作台首屏，无整屏花屏、上下颠倒、偏色或明显缺字方框。
+1. **烧录启动（含冷上电 POR）**：完全断电重新上电后串口无 panic / 看门狗重启，日志依次出现 `内嵌字体：12 个 binfont`、`LVGL 9.4.0 显示端口就绪 (172x640, RGB565_SWAPPED, FULL)`、`S31 LVGL 业务启动完成`；屏幕无白闪过渡（预刷黑帧 + 黑底）正常点亮（初始背光 50%），直接显示工作台首屏，无冷启动花屏、上下颠倒、偏色或明显缺字方框，也不应再出现 `on_color_trans_done ... overwritten` 回调覆盖告警。
 2. **字体与字重**：工作台标题/正文/按钮中文正常显示，SemiBold/Medium/Regular 字重差异可辨，中英文混排基线正常（注意：Medium/SemiBold 档目前只含 548 字界面档，若新增了未在生成时被扫描到的汉字，这两档可能缺字，需重新生成字体）。
 3. **切页与分页指示**：通过框架手势在 **工作台 ↔ 正在播放 ↔ UI 检视** 之间切换，`UiPager` 切页动画与底部/顶部页指示正确，页面内容不被状态栏/手势条遮挡；进入 `正在播放` 页再进入 `UI 检视` 不崩溃、堆不持续上涨。
 4. **工作台交互与覆盖层**：点击各状态区/入口能弹出对应 `UiOverlay` Sheet 或 Toast/StatusBanner；模态 Sheet 打开期间禁用切页手势、下拉或点遮罩行为符合 `dismissible` 配置；待授权倒计时与空闲升级等本地状态推进正常（当前为模拟状态，不代表已连电脑）。
@@ -180,10 +181,10 @@ python tools/gen_ui_tokens.py --check
 - **未接真实后端**：电脑端 Agent 协议、音频编码/上传、真实音乐流解码播放未接入当前三页；工作台与正在播放中的文本、进度、Wi-Fi/蓝牙/电量图标状态来自本地视图模型/模拟预设。
 - **字库覆盖边界**：12px/14px Regular 覆盖 GB2312 一级常用字（4019 字常用档）；Medium 500 与 SemiBold 600 档仅包含当前源码字符串中的 548 个界面字符，动态长文本若大量出现在这些字重下需要扩充字符集后重新生成。
 - **外设未接入当前页**：SD、摄像头、Wi-Fi、经典蓝牙、PMIC、I2S 麦克风/扬声器驱动保留在 `components/BSP/` 中并已参与编译配置，但未在当前三页中初始化或接入真实数据链路。
-- **构建期大小**：固件内嵌 12 个新字体（约 1.2MB）与图标库（约 0.21MB），实测 `s31_lcd.bin` 约 2.29MB；`factory` 已预留 8MB（剩余约 72.7%），余量充足。未引用的旧 `VOICE_AGENT` 字体符号会被链接器 GC 回收，但若后续彻底清理旧模块代码与 `main/CMakeLists.txt` 中的旧 bin 嵌入段，源码与构建步骤会更清爽。
+- **构建期大小**：固件内嵌 12 个新字体（约 1.2MB）与图标库（约 0.21MB），实测 `s31_lcd.bin` 约 2.20MB；`factory` 已预留 8MB（剩余约 72.5%），余量充足。未引用的旧 `VOICE_AGENT` 字体符号会被链接器 GC 回收，但若后续彻底清理旧模块代码与 `main/CMakeLists.txt` 中的旧 bin 嵌入段，源码与构建步骤会更清爽。
 
 ## 开源许可
 
 - 工程代码以 **Apache License 2.0** 授权（见上级目录 `../LICENSE`；若将 `demo/` 单独作为仓库根目录发布，请把该 LICENSE 复制到仓库根目录）。
 - 内嵌与随仓的 **Noto Sans SC** 字体遵循 **SIL Open Font License 1.1**（`assets/fonts/LICENSE-NotoSansSC.txt`）。
-- `docs/apple-design-skill/` 等第三方资料保留其各自原始许可证；`components/BSP` 与 `components/UI` 中的代码遵循项目许可证（若文件头另注 SPDX 从其注）。
+- 第三方依赖组件（`lvgl`、`esp_lvgl_port`、`esp_lcd_axs15231b` 等，由组件管理器下载）与代码内引用的乐鑫/Middleware 组件遵循各自原始开源许可证。

@@ -10,8 +10,6 @@
 #include "esp_log.h"
 #include "esp_lcd_touch.h"
 #include "esp_lvgl_port.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "lcd.hpp"
 #include "touch.hpp"
 
@@ -19,58 +17,15 @@ namespace {
 
 constexpr uint16_t kLcdHRes = 172;
 constexpr uint16_t kLcdVRes = 640;
-constexpr uint32_t kDmaDoneTimeoutMs = 1000;
 
 constexpr uint8_t kTouchReleaseConfirmPolls = 2;
 
 esp_lcd_panel_handle_t s_panel = nullptr;
-SemaphoreHandle_t s_dmaDoneSem = nullptr;
-StaticSemaphore_t s_dmaDoneSemBuf;
 esp_lcd_touch_handle_t s_touch = nullptr;
 uint16_t s_last_touch_x = 0;
 uint16_t s_last_touch_y = 0;
 uint8_t s_touch_release_polls = 0;
 bool s_touch_down = false;
-
-bool IRAM_ATTR lcdDmaDoneCallback(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *edata, void *user_ctx)
-{
-    (void)io;
-    (void)edata;
-    (void)user_ctx;
-    BaseType_t woken = pdFALSE;
-    if (s_dmaDoneSem != nullptr) {
-        xSemaphoreGiveFromISR(s_dmaDoneSem, &woken);
-    }
-    return woken == pdTRUE;
-}
-
-void lcdFlushCallback(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
-{
-    (void)area;
-    if (px_map == nullptr || s_panel == nullptr || s_dmaDoneSem == nullptr) {
-        lv_display_flush_ready(disp);
-        return;
-    }
-
-    if (!lv_display_flush_is_last(disp)) {
-        lv_display_flush_ready(disp);
-        return;
-    }
-
-    auto *fb = reinterpret_cast<uint16_t *>(px_map);
-    const uint32_t fb_px = static_cast<uint32_t>(kLcdHRes) * kLcdVRes;
-
-    xSemaphoreTake(s_dmaDoneSem, 0);
-    lv_draw_sw_rgb565_swap(fb, fb_px);
-    const esp_err_t ret = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, kLcdHRes, kLcdVRes, fb);
-    if (ret != ESP_OK) {
-        ESP_LOGE("DISPLAY_LVGL", "整屏发送失败: %s", esp_err_to_name(ret));
-    } else if (xSemaphoreTake(s_dmaDoneSem, pdMS_TO_TICKS(kDmaDoneTimeoutMs)) != pdTRUE) {
-        ESP_LOGW("DISPLAY_LVGL", "等待 QSPI 整屏 DMA 完成超时");
-    }
-    lv_draw_sw_rgb565_swap(fb, fb_px);
-    lv_display_flush_ready(disp);
-}
 
 
 /* 触摸读取加释放确认：单帧空数据/瞬时 I2C 错误不立即判为松手，避免长按被抖动中断。 */
@@ -136,34 +91,22 @@ esp_err_t DisplayLvgl::init(Lcd &lcd, Touch &touch)
     disp_cfg.hres = kLcdHRes;
     disp_cfg.vres = kLcdVRes;
     disp_cfg.monochrome = false;
-    disp_cfg.color_format = LV_COLOR_FORMAT_RGB565;
+    disp_cfg.color_format = LV_COLOR_FORMAT_RGB565_SWAPPED;
     /* QSPI panel IO 开启 psram_dma_direct，可直接从 PSRAM 整屏 DMA，避免占用 220KB 内部 SRAM */
     disp_cfg.flags.buff_dma = false;
     disp_cfg.flags.buff_spiram = true;
     disp_cfg.flags.sw_rotate = false;
     disp_cfg.flags.swap_bytes = false;
-    disp_cfg.flags.full_refresh = false;
-    disp_cfg.flags.direct_mode = true;
+    /* 与厂家参考例程一致使用 full_refresh（FULL 模式每次完整渲染整屏再发送），
+       不使用 DIRECT 非全刷，避免 PSRAM 缓冲中未重绘区域残留随机数据上屏。
+       flush 直接使用 lvgl_port_add_disp 默认回调，DMA 完成由端口注册的回调统一收尾。 */
+    disp_cfg.flags.full_refresh = true;
+    disp_cfg.flags.direct_mode = false;
+    s_panel = lcd.panel();
     m_display = lvgl_port_add_disp(&disp_cfg);
     if (m_display == nullptr) {
         ESP_LOGE(TAG, "添加 LVGL 显示失败");
         return ESP_ERR_NO_MEM;
-    }
-
-    s_panel = lcd.panel();
-    s_dmaDoneSem = xSemaphoreCreateBinaryStatic(&s_dmaDoneSemBuf);
-    if (s_dmaDoneSem == nullptr) {
-        ESP_LOGE(TAG, "创建 DMA 完成信号量失败");
-        return ESP_ERR_NO_MEM;
-    }
-    lv_display_set_flush_cb(m_display, lcdFlushCallback);
-
-    esp_lcd_panel_io_callbacks_t io_cbs = {};
-    io_cbs.on_color_trans_done = lcdDmaDoneCallback;
-    const esp_err_t cb_ret = esp_lcd_panel_io_register_event_callbacks(lcd.io(), &io_cbs, nullptr);
-    if (cb_ret != ESP_OK) {
-        ESP_LOGE(TAG, "注册 LCD DMA 回调失败: %s", esp_err_to_name(cb_ret));
-        return cb_ret;
     }
 
     lvgl_port_touch_cfg_t touch_cfg = {};
@@ -184,9 +127,12 @@ esp_err_t DisplayLvgl::init(Lcd &lcd, Touch &touch)
         return ESP_ERR_TIMEOUT;
     }
     lv_display_set_rotation(m_display, LV_DISPLAY_ROTATION_0);
+    /* 默认浅色主题屏幕先设为纯黑底，避免首帧亮屏白闪 */
+    lv_obj_set_style_bg_color(lv_screen_active(), lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(lv_screen_active(), LV_OPA_COVER, 0);
     unlock();
 
-    ESP_LOGI(TAG, "LVGL %d.%d.%d 显示端口就绪 (%ux%u, RGB565, DIRECT)",
+    ESP_LOGI(TAG, "LVGL %d.%d.%d 显示端口就绪 (%ux%u, RGB565_SWAPPED, FULL)",
              LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH, kLcdHRes, kLcdVRes);
     return ESP_OK;
 }

@@ -64,7 +64,7 @@ python tools/gen_ui_fonts.py --check                 # 校验字符覆盖 + TARG
 
 ```bash
 python -m pip install Pillow
-python tools/gen_ui_icons.py        # 从 docs/ui_specs/design/src/icon_kit.py 栅格化到 assets/ui/icons/icons.bin + ui_icons_gen.h
+python tools/gen_ui_icons.py        # 从 tools/icon_kit.py 矢量定义栅格化到 assets/ui/icons/icons.bin + ui_icons_gen.h
 python tools/gen_ui_icons.py --check
 python tools/gen_ui_tokens.py       # themes/tokens.json -> components/UI/TOKENS/ui_tokens_gen.h
 python tools/gen_ui_tokens.py --check

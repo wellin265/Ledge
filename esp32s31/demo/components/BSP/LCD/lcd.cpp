@@ -8,12 +8,25 @@
 
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_axs15231b.h"
+#include "esp_lcd_panel_commands.h"
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "my_spi.hpp"
 
-/* 步骤 1: 屏厂 QSPI 初始化序列（结尾 0x11→0x29 已退出睡眠并开显示） */
+/* QSPI 参数写指令头（与官方驱动 tx_param 一致：0x02 opcode + 8bit 命令，32bit 命令相） */
+static constexpr uint32_t kQspiCmdHeaderBase = (0x02u << 24);
+
+static esp_err_t sendQspiParam(esp_lcd_panel_io_handle_t io, uint8_t cmd, const void *data, size_t size)
+{
+    const uint32_t header = kQspiCmdHeaderBase | (static_cast<uint32_t>(cmd) << 8);
+    return esp_lcd_panel_io_tx_param(io, header, data, size);
+}
+
+/* 步骤 1: 屏厂 QSPI 寄存器配置序列（必须在睡眠态 SLPOUT 之前下发，结尾先不解开显示） */
 static const axs15231b_lcd_init_cmd_t s_init_cmds[] = {
     {0xBB, (uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5A, 0xA5}, 8, 0},
     {0xCA, (uint8_t[]){0x21, 0x36, 0x00, 0x22}, 4, 0},
@@ -43,8 +56,7 @@ static const axs15231b_lcd_init_cmd_t s_init_cmds[] = {
     {0xE4, (uint8_t[]){0x19, 0x20, 0x0D, 0x14, 0x0D, 0x08, 0x12, 0x2A, 0xD4, 0x26, 0x0E, 0x15, 0x13, 0x34, 0x39, 0x2f, 0x03}, 17, 0},
     {0xE5, (uint8_t[]){0x38, 0x20, 0x0D, 0x13, 0x0D, 0x07, 0x12, 0x29, 0xC4, 0x25, 0x0D, 0x15, 0x12, 0x33, 0x39, 0x2f, 0x27}, 17, 0},
     {0xBB, (uint8_t[]){0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}, 8, 0},
-    {0x11, (uint8_t[]){0x00}, 0, 200},
-    {0x29, (uint8_t[]){0x00}, 0, 100},
+    {0x13, (uint8_t[]){0x00}, 0, 0}, /* 0x13 Normal Mode On（屏厂默认序列项） */
 };
 
 Lcd::Lcd(MySpi &spi, const LcdConfig &cfg) : m_spi(spi), m_cfg(cfg)
@@ -86,6 +98,8 @@ esp_err_t Lcd::init()
 
     /* 步骤 2: 背光先置熄灭态，避免初始化期间花屏 */
     if (m_cfg.backlight_io != GPIO_NUM_NC) {
+        /* 释放 app_main 早期预拉低时的普通 GPIO 占用标记，避免 LEDC 注册冲突告警 */
+        gpio_reset_pin(m_cfg.backlight_io);
         if (m_cfg.backlight_pwm) {
             ESP_RETURN_ON_ERROR(initBacklightPwm(), TAG, "背光 PWM 初始化失败");
         } else {
@@ -100,7 +114,14 @@ esp_err_t Lcd::init()
         }
     }
 
-    /* 步骤 3: 在已初始化的 QSPI 总线上创建面板 IO（命令 32bit，参数 8bit，四线模式） */
+    /* 步骤 3: 创建 IO 前先保持硬复位低电平（app_main 已配置为输出并拉低，此处维持即可），
+       隔离 SPI 设备/CS 挂载期间可能的毛刺，且不重复申请 GPIO 占用标记 */
+    if (m_cfg.reset_io != GPIO_NUM_NC) {
+        ESP_ERROR_CHECK(gpio_set_level(m_cfg.reset_io, 0));
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    /* 步骤 4: 在已初始化的 QSPI 总线上创建面板 IO（命令 32bit，参数 8bit，四线模式） */
     esp_lcd_panel_io_spi_config_t io_cfg = {};
     io_cfg.cs_gpio_num = m_cfg.cs_io;
     io_cfg.dc_gpio_num = GPIO_NUM_NC; /* QSPI 无 DC 线，命令/数据靠 32bit opcode 区分 */
@@ -113,7 +134,12 @@ esp_err_t Lcd::init()
     io_cfg.flags.psram_dma_direct = true; /* 整屏影子帧在 PSRAM，QSPI DMA 直接读，避免分配内部 bounce buffer */
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi(static_cast<esp_lcd_spi_bus_handle_t>(m_spi.host()), &io_cfg, &m_io));
 
-    /* 步骤 4: 创建 AXS15231B 面板（QSPI 接口 + 厂家初始化序列） */
+    /* 释放 RST 引脚先前的普通 GPIO 占用标记，交由面板驱动重新配置 */
+    if (m_cfg.reset_io != GPIO_NUM_NC) {
+        gpio_reset_pin(m_cfg.reset_io);
+    }
+
+    /* 步骤 5: 创建 AXS15231B 面板句柄（只用其 draw_bitmap 的整帧 QSPI 通道，不走默认 init 顺序） */
     axs15231b_vendor_config_t vendor_cfg = {};
     vendor_cfg.init_cmds = s_init_cmds;
     vendor_cfg.init_cmds_size = sizeof(s_init_cmds) / sizeof(s_init_cmds[0]);
@@ -126,13 +152,52 @@ esp_err_t Lcd::init()
     dev_cfg.vendor_config = &vendor_cfg;
     ESP_ERROR_CHECK(esp_lcd_new_panel_axs15231b(m_io, &dev_cfg, &m_panel));
 
-    /* 步骤 5: 硬复位并下发初始化序列（0x11→0x29 已开显示） */
-    ESP_ERROR_CHECK(esp_lcd_panel_reset(m_panel));
-    ESP_ERROR_CHECK(esp_lcd_panel_init(m_panel));
-    /* 注意：本版厂商驱动 esp_lcd_panel_disp_on_off 的参数语义反向（off=true 表示关屏），
-       初始化序列末尾已开显示，这里不再调用，避免误关屏 */
+    /* 步骤 6: 充分的冷启动硬复位 + 软复位，保证电源与内部振荡器稳定后再配置寄存器 */
+    if (m_cfg.reset_io != GPIO_NUM_NC) {
+        ESP_ERROR_CHECK(gpio_set_level(m_cfg.reset_io, 0));
+        vTaskDelay(pdMS_TO_TICKS(20));
+        ESP_ERROR_CHECK(gpio_set_level(m_cfg.reset_io, 1));
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+    ESP_RETURN_ON_ERROR(sendQspiParam(m_io, LCD_CMD_SWRESET, nullptr, 0), TAG, "SWRESET failed");
+    vTaskDelay(pdMS_TO_TICKS(120));
 
-    ESP_LOGI(TAG, "AXS15231B 初始化完成 %ux%u, %ubit, QSPI %u kHz",
+    /* 步骤 7: 严格在睡眠态下发 0xBB 厂商电源/时钟/Gamma 序列，再退出睡眠（SLPOUT）。
+       官方 esp_lcd_panel_init() 会先 SLPOUT 再发厂商序列，冷上电（POR）下电源/时钟未按厂家顺序锁存，
+       而热复位面板处于热态所以容错——这正是冷上电花屏、软复位正常的核心差异。 */
+    for (size_t i = 0; i < sizeof(s_init_cmds) / sizeof(s_init_cmds[0]); ++i) {
+        ESP_RETURN_ON_ERROR(sendQspiParam(m_io, s_init_cmds[i].cmd, s_init_cmds[i].data,
+                                          s_init_cmds[i].data_bytes), TAG, "init cmd failed");
+        if (s_init_cmds[i].delay_ms > 0) {
+            vTaskDelay(pdMS_TO_TICKS(s_init_cmds[i].delay_ms));
+        }
+    }
+    ESP_RETURN_ON_ERROR(sendQspiParam(m_io, 0x11, nullptr, 0), TAG, "SLPOUT failed");
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    const uint8_t colmod_val = 0x55; /* RGB565 16bit（本屏 QSPI 实测仅 16bit 可用） */
+    ESP_RETURN_ON_ERROR(sendQspiParam(m_io, LCD_CMD_COLMOD, &colmod_val, 1), TAG, "COLMOD failed");
+    const uint8_t madctl_val = (m_cfg.rgb_order == LCD_RGB_ELEMENT_ORDER_BGR) ? LCD_CMD_BGR_BIT : 0x00;
+    ESP_RETURN_ON_ERROR(sendQspiParam(m_io, LCD_CMD_MADCTL, &madctl_val, 1), TAG, "MADCTL failed");
+
+    /* 步骤 8: 开显示（0x29）前先写一帧全黑 GRAM 归位并清掉冷上电随机显存。
+       遵循 QSPI 协议约束：不发送 RASET，只通过 y_start=0 的整屏 draw_bitmap 触发 RAMWR 从头连续写入。 */
+    const size_t frame_bytes = static_cast<size_t>(m_cfg.width) * m_cfg.height * 2U;
+    void *black_fb = heap_caps_calloc(1, frame_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (black_fb != nullptr) {
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_draw_bitmap(m_panel, 0, 0, m_cfg.width, m_cfg.height, black_fb),
+                            TAG, "black frame draw failed");
+        vTaskDelay(pdMS_TO_TICKS(150)); /* 50MHz QSPI 整帧约 9ms，留足裕量确保 DMA 读完再释放临时缓冲 */
+        heap_caps_free(black_fb);
+    } else {
+        ESP_LOGW(TAG, "临时黑帧缓冲分配失败，跳过预刷黑帧");
+    }
+
+    /* 初始化末尾直接开显示（0x29），后续 LVGL 按原厂整屏方式连续刷新 */
+    ESP_RETURN_ON_ERROR(sendQspiParam(m_io, 0x29, nullptr, 0), TAG, "DISPON failed");
+    vTaskDelay(pdMS_TO_TICKS(200));
+
+    ESP_LOGI(TAG, "AXS15231B 初始化完成 %ux%u, %ubit, QSPI %u kHz (厂商序列先于SLPOUT+预刷黑帧)",
              m_cfg.width, m_cfg.height, m_cfg.bits_per_pixel, static_cast<unsigned>(m_cfg.pclk_hz / 1000));
     return ESP_OK;
 }

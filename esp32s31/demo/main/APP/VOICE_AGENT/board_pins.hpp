@@ -26,6 +26,6 @@ constexpr gpio_num_t kTouchInt = GPIO_NUM_15;
 
 constexpr uint16_t kLcdWidth = 172;
 constexpr uint16_t kLcdHeight = 640;
-constexpr uint32_t kLcdPclkHz = 50 * 1000 * 1000;
+constexpr uint32_t kLcdPclkHz = 50 * 1000 * 1000; /* QSPI 时钟保持原工程 50MHz */
 
 } // namespace board_pins

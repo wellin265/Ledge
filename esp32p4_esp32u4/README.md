@@ -52,3 +52,6 @@ ESP32-U4WDH 内封的是 **4MB 3.3V Flash**，其 `GPIO12(MTDI)` 电压 strappin
 - 音乐播放器使用 `minimp3`（许可证见 `demo/main/APP/PLAYER/minimp3_LICENSE.txt`）。
 - 屏幕 UI 中文点阵字库使用随仓附带的 **Noto Sans SC** 字体生成（**SIL Open Font License 1.1**，见 `demo/tools/fonts/LICENSE-NotoSansSC.txt`），无商业字体版权问题。
 - 乐鑫芯片数据手册等厂商文档请前往乐鑫官网下载，未随本仓库分发。
+
+## 屏幕资料
+- 仓库地址：https://github.com/osptek/display-amoled-3.19inch-262x928.git

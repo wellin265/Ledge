@@ -18,7 +18,7 @@
 为什么是 A8 而不是 binfont:
   * 图标必须能按 currentColor 着色（S1 §5.1「默认 currentColor；禁止多色图标」）。
     A8 只带 alpha，填充色完全交给 LVGL 的 image_recolor，天然满足单色着色。
-  * 不需要把描边反算成字形轮廓。矢量定义在 docs/ui_specs/design/src/icon_kit.py，
+  * 不需要把描边反算成字形轮廓。矢量定义在 tools/icon_kit.py，
     直接按目标像素栅格化即可，线宽 / 端点 / 安全区与设计示意完全同源。
   * 设备端不做任何缩放：按实际用到的像素档各出一张，避免缩放糊边。
 
@@ -33,9 +33,9 @@ import sys
 from PIL import Image, ImageDraw
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "docs" / "ui_specs" / "design" / "src"))
+sys.path.insert(0, str(ROOT / "tools"))
 
-import icon_kit  # noqa: E402
+import icon_kit
 
 OUT_DIR = ROOT / "assets" / "ui" / "icons"
 BLOB = OUT_DIR / "icons.bin"

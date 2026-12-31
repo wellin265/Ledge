@@ -44,6 +44,9 @@ set(requires
     esp_netif
     bt
     log
+    esp_driver_gpio
+    heap
+    freertos
 )
 
 idf_component_register(SRC_DIRS ${src_dirs}

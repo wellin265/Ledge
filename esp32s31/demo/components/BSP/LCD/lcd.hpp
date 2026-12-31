@@ -41,7 +41,7 @@ public:
     Lcd(const Lcd &) = delete;
     Lcd &operator=(const Lcd &) = delete;
 
-    /* 创建 panel IO + panel，复位并下发厂家初始化序列，幂等 */
+    /* 创建 panel IO + panel，硬复位+SWRESET 后于睡眠态下发厂家序列、预刷黑帧再开显示，幂等 */
     esp_err_t init();
     /* 背光开关（等价 setBrightness(on ? 100 : 0)），须在 init() 之后调用 */
     esp_err_t setBacklight(bool on);

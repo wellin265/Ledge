@@ -11,7 +11,18 @@ s = 图标边长（逻辑像素），内部按 24du 归一化。
 """
 import math
 
-from mockup_kit import blend, hexrgb
+
+def hexrgb(s):
+    s = s.lstrip("#")
+    if len(s) == 8:
+        a = int(s[6:8], 16) / 255.0
+        rgb = tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+        return rgb, a
+    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4)), 1.0
+
+
+def blend(fg, bg, alpha):
+    return tuple(int(round(fg[i] * alpha + bg[i] * (1 - alpha))) for i in range(3))
 
 
 def icon_glyph(cv, name, cx, cy, s, color, w=None, off=None, level=None):
